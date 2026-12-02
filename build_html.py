@@ -231,3 +231,254 @@ function toggleNotes() {{
   const d = document.getElementById("notes-drawer");
   d.style.display = d.style.display === "none" ? "flex" : "none";
 }}
+function openDB() {{
+  return new Promise((res, rej) => {{
+    const req = indexedDB.open("ChromiumMicrokernelVault", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("notes");
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  }});
+}}
+
+async function deriveKey(password, salt) {{
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    {{ name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" }},
+    baseKey,
+    {{ name: "AES-GCM", length: 256 }},
+    false,
+    ["encrypt", "decrypt"]
+  );
+}}
+
+async function saveVault() {{
+  const pass = document.getElementById("note-pass").value;
+  if (!pass) return alert("Enter a password first to lock your notes/PDFs.");
+  const scope = document.getElementById("note-scope").value;
+  const text = document.getElementById("note-text").value;
+  const files = document.getElementById("note-file").files;
+  const attachments = [];
+  for (const f of files) {{
+    const buf = await f.arrayBuffer();
+    attachments.push({{ name: f.name, type: f.type, bytes: Array.from(new Uint8Array(buf)) }});
+  }}
+  const payload = JSON.stringify({{ text, attachments }});
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt);
+  const cipher = await crypto.subtle.encrypt({{ name: "AES-GCM", iv }}, key, new TextEncoder().encode(payload));
+  const db = await openDB();
+  const tx = db.transaction("notes", "readwrite");
+  tx.objectStore("notes").put({{ salt: Array.from(salt), iv: Array.from(iv), cipher: Array.from(new Uint8Array(cipher)) }}, scope);
+  alert("Encrypted & saved locally!");
+}}
+
+async function loadVault() {{
+  const pass = document.getElementById("note-pass").value;
+  if (!pass) return alert("Enter your vault password.");
+  const scope = document.getElementById("note-scope").value;
+  const db = await openDB();
+  const tx = db.transaction("notes", "readonly");
+  const req = tx.objectStore("notes").get(scope);
+  req.onsuccess = async () => {{
+    if (!req.result) return alert("No saved notes or PDFs for this scope yet.");
+    try {{
+      const key = await deriveKey(pass, new Uint8Array(req.result.salt));
+      const plain = await crypto.subtle.decrypt(
+        {{ name: "AES-GCM", iv: new Uint8Array(req.result.iv) }},
+        key,
+        new Uint8Array(req.result.cipher)
+      );
+      const data = JSON.parse(new TextDecoder().decode(plain));
+      document.getElementById("note-text").value = data.text || "";
+      const list = document.getElementById("attachments-list");
+      list.innerHTML = "";
+      (data.attachments || []).forEach(att => {{
+        const blob = new Blob([new Uint8Array(att.bytes)], {{ type: att.type }});
+        const url = URL.createObjectURL(blob);
+        list.innerHTML += `<div><a style="color:#58a6ff" href="${{url}}" target="_blank">${{att.name}}</a></div>`;
+      }});
+    }} catch (e) {{
+      alert("Wrong password or corrupted vault data.");
+    }}
+  }};
+}}
+</script>
+</body>
+</html>
+"""
+
+
+def main():
+    repos_root = pathlib.Path(sys.argv[1])
+    out_dir = pathlib.Path(sys.argv[2])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    version_files = {}
+    for v in VERSION_META:
+        tag = v["tag"]
+        print(f"Scanning {tag}...")
+        version_files[tag] = scan_dir(repos_root / tag)
+
+    prev_files = {}
+    for v in VERSION_META:
+        tag = v["tag"]
+        files = version_files[tag]
+        if not files:
+            continue
+        print(f"Indexing & rendering {tag}...")
+        all_paths = set(files.keys())
+        xref, tooltips = index_version(files)
+        known = set(xref.keys())
+
+        tag_dir = out_dir / tag
+        tag_dir.mkdir(parents=True, exist_ok=True)
+        (tag_dir / "xref_index.js").write_text("window.XREF_INDEX = " + json.dumps(xref) + ";", encoding="utf-8")
+
+        for path, text in files.items():
+            prev_text = prev_files.get(path)
+            added_lines = compute_added_lines(prev_text if prev_text != text else None, text)
+
+            depth = len(pathlib.PurePosixPath(path).parts)
+            root_rel = "../" * depth
+            pills = []
+            code_rows = []
+
+            for idx, raw_line in enumerate(text.splitlines(), 1):
+                m = CPP_FUNC_RE.match(raw_line)
+                if m and m.group(1) not in IGNORE_WORDS and len(pills) < 12:
+                    pills.append(f'<a class="pill" href="#L{idx}">{html.escape(m.group(1))}</a>')
+
+                esc = html.escape(raw_line)
+                inc_m = INCLUDE_RE.match(esc)
+                if inc_m:
+                    target = resolve_include(inc_m.group(3), path, all_paths)
+                    if target:
+                        rel_href = os.path.relpath(f"{tag}/{target}.html", f"{tag}/{pathlib.PurePosixPath(path).parent}").replace("\\", "/")
+                        rendered_line = f'{inc_m.group(1)}{inc_m.group(2)}<a class="inc" href="{rel_href}">{inc_m.group(3)}</a>{inc_m.group(4)}'
+                    else:
+                        rendered_line = esc
+                else:
+                    def repl(m):
+                        w = m.group(1)
+                        if w in CORE_PRIMITIVES:
+                            return f'<span class="ipc" onclick="showXref(\'{w}\')">{w}</span>'
+                        if w in known:
+                            tip = html.escape(tooltips.get(w, ""), quote=True)
+                            return f'<span class="sym" title="{tip}" onclick="showXref(\'{w}\')">{w}</span>'
+                        return w
+                    rendered_line = re.sub(r"\b([a-zA-Z_]\w*)\b", repl, esc)
+
+                if ARCH_IFDEF_RE.match(raw_line):
+                    cls = "line arch-hw"
+                elif idx in added_lines:
+                    cls = "line added"
+                else:
+                    cls = "line"
+                code_rows.append(f'<div class="{cls}" id="L{idx}"><a class="lno" href="#L{idx}">{idx}</a><span>{rendered_line}</span></div>')
+
+            ver_opts = "".join(f'<option value="{ver}" {"selected" if ver == tag else ""}>{ver}</option>' for ver in VERSIONS if version_files.get(ver))
+            mod_dir = str(pathlib.PurePosixPath(path).parent)
+            out_file = tag_dir / f"{path}.html"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(
+                HTML_TEMPLATE.format(
+                    tag=tag, path=path, root_rel=root_rel, version_options=ver_opts,
+                    pills_html="".join(pills), code_html="\n".join(code_rows), module_dir=mod_dir
+                ),
+                encoding="utf-8"
+            )
+        prev_files = files
+
+        quick_links = "".join(
+            f'<li><a href="{sf}.html" style="color:#58a6ff;">{sf}</a></li>'
+            for sf in v["start_files"] if sf in all_paths
+        )
+        file_list = "".join(f'<li><a href="{p}.html" style="color:#c9d1d9;">{p}</a></li>' for p in sorted(files))
+        (out_dir / tag / "index.html").write_text(
+            f'<body style="background:#0d1117;color:#c9d1d9;font-family:monospace;padding:20px;">'
+            f'<p><a href="../index.html" style="color:#58a6ff;">&larr; All Chromium Microkernel Milestones</a></p>'
+            f'<h2>{tag} — {v["era"]}</h2>'
+            f'<p style="color:#8b949e;">{v["notes"]}</p>'
+            f'<h3 style="color:#3fb950;">Start Here (Core Architecture Files)</h3><ul>{quick_links}</ul>'
+            f'<h3>All Indexed Files ({len(files)})</h3><ul>{file_list}</ul></body>',
+            encoding="utf-8"
+        )
+
+    rows = []
+    for v in VERSION_META:
+        tag = v["tag"]
+        count = len(version_files[tag])
+        if not count:
+            continue
+        start_html = "<br>".join(
+            f'<a href="{tag}/{sf}.html" style="color:#79c0ff;font-size:12px;">{pathlib.PurePosixPath(sf).name}</a>'
+            for sf in v["start_files"] if sf in version_files[tag]
+        )
+        rows.append(
+            f'<tr style="border-bottom:1px solid #30363d;">'
+            f'<td style="padding:12px;"><a href="{tag}/index.html" style="color:#58a6ff;font-weight:bold;">{tag}</a></td>'
+            f'<td style="padding:12px;color:#3fb950;">{v["era"]}</td>'
+            f'<td style="padding:12px;"><a href="https://github.com" style="color:#a5d6ff;" target="_blank">chromium/chromium</a></td>'
+            f'<td style="padding:12px;">{count} files</td>'
+            f'<td style="padding:12px;">{start_html}</td>'
+            f'<td style="padding:12px;color:#8b949e;font-family:sans-serif;">{v["notes"]}</td>'
+            f'</tr>'
+        )
+
+    latest_tag = next((v["tag"] for v in reversed(VERSION_META) if version_files.get(v["tag"])), "")
+    hw_rows = "".join(
+        f'<tr style="border-bottom:1px solid #30363d;">'
+        f'<td style="padding:10px;"><a href="{latest_tag}/{hp}.html" style="color:#ff7b72;">{hp}</a></td>'
+        f'<td style="padding:10px;color:#d29922;">{desc}</td>'
+        f'</tr>'
+        for hp, desc in MACHINE_HOTSPOTS if latest_tag and hp in version_files.get(latest_tag, {})
+    )
+
+    front_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chromium Microkernel &amp; Browser Kernel Explorer (Genes #1–#11)</title>
+<style>
+  body {{ background: #0d1117; color: #c9d1d9; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 32px; max-width: 1260px; margin: auto; }}
+  h1, h2 {{ color: #f0f6fc; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 16px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }}
+  th {{ text-align: left; padding: 12px; background: #21262d; color: #f0f6fc; border-bottom: 1px solid #30363d; }}
+</style>
+</head>
+<body>
+  <h1>Chromium Microkernel &amp; Browser Kernel Explorer (Chromosomes 1 &amp; 2)</h1>
+  <p style="color:#8b949e;font-family:sans-serif;line-height:1.6;">
+    Covers Chromium's OS-grade foundation &amp; kernel: <code>PartitionAlloc</code> (MiraclePtr), <code>SequenceManager</code>, <code>Mojo IPC</code>, <code>seccomp-bpf</code> Sandbox, <code>Site Isolation</code>, <code>QUIC/HTTP3</code>, and origin-partitioned <code>Storage</code>.
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Milestone</th>
+        <th>Architectural Era</th>
+        <th>Repository</th>
+        <th>Indexed Files</th>
+        <th>Start Here</th>
+        <th>Key Breakthroughs</th>
+      </tr>
+    </thead>
+    <tbody>{"".join(rows)}</tbody>
+  </table>
+
+  <h2 style="margin-top:32px;color:#ff7b72;">Machine-Specific &amp; OS-Dependent Hotspots ({latest_tag})</h2>
+  <table>
+    <thead>
+      <tr><th>Hardware / OS Boundary File</th><th>Architectural Base &amp; Role</th></tr>
+    </thead>
+    <tbody>{hw_rows}</tbody>
+  </table>
+</body>
+</html>"""
+    (out_dir / "index.html").write_text(front_html, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+
